@@ -1,0 +1,642 @@
+import { useState, useRef, useEffect, useCallback, createContext, useContext } from "react";
+
+// ════════════════════════════════════════════════════════════
+// ARCHITECTURE OVERVIEW
+// ════════════════════════════════════════════════════════════
+// This prototype simulates a production-ready multi-tenant SaaS.
+//
+// LAYER 1 — Tenant Config  (in prod: fetched from DB by subdomain/slug)
+// LAYER 2 — Auth Service   (in prod: JWT tokens via Supabase Auth / NextAuth)
+// LAYER 3 — Backend API    (in prod: Node/Express/Next.js API routes)
+// LAYER 4 — Database       (in prod: Supabase / PostgreSQL)
+// ════════════════════════════════════════════════════════════
+
+// ────────────────────────────────────────────
+// LAYER 1 · MULTI-TENANT CONFIG
+// In production: GET /api/tenant?slug=edupeak
+// Returns institute-specific config from DB
+// ────────────────────────────────────────────
+const TENANTS = {
+  edupeak: {
+    slug: "edupeak",
+    name: "EduPeak Academy",
+    tagline: "JEE · NEET · Foundation",
+    accentColor: "#7C6FFF",
+    courses: ["JEE Mains", "JEE Advanced", "NEET", "Foundation (8–10)"],
+    fees: { "JEE Mains": "₹85,000/yr", "JEE Advanced": "₹1,10,000/yr", NEET: "₹90,000/yr", "Foundation (8–10)": "₹45,000/yr" },
+    batches: { morning: "6:00 AM – 9:00 AM", evening: "4:00 PM – 7:00 PM" },
+    contact: "+91 98765 43210",
+    admins: [{ username: "admin", passwordHash: "admin123" }], // ⚠️ In prod: bcrypt hashed, stored in DB, verified server-side
+  },
+  // brightstar: { slug: "brightstar", name: "BrightStar Institute", ... },
+  // Each new institute = new tenant row in DB, zero code changes
+};
+
+const getCurrentTenant = () => {
+  // In prod: parse window.location.hostname → "edupeak.yourplatform.com" → slug "edupeak"
+  return TENANTS["edupeak"];
+};
+
+// ────────────────────────────────────────────
+// LAYER 2 · AUTH SERVICE
+// In prod: Supabase Auth / NextAuth / custom JWT
+// ────────────────────────────────────────────
+const AUTH_SESSION_KEY = "ep_auth_session";
+
+const AuthService = {
+  login(tenant, username, password) {
+    // ⚠️ PRODUCTION: POST /api/auth/login → server verifies bcrypt hash → returns JWT
+    const admin = tenant.admins.find(
+      (a) => a.username === username && a.passwordHash === password
+    );
+    if (!admin) return { success: false, error: "Invalid credentials" };
+    const session = { username, tenantSlug: tenant.slug, expiresAt: Date.now() + 8 * 3600 * 1000 };
+    localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
+    return { success: true, session };
+  },
+  logout() { localStorage.removeItem(AUTH_SESSION_KEY); },
+  getSession() {
+    try {
+      const raw = localStorage.getItem(AUTH_SESSION_KEY);
+      if (!raw) return null;
+      const session = JSON.parse(raw);
+      if (Date.now() > session.expiresAt) { AuthService.logout(); return null; }
+      return session;
+    } catch { return null; }
+  },
+  isAuthenticated() { return !!AuthService.getSession(); },
+};
+
+// ────────────────────────────────────────────
+// LAYER 3 · BACKEND API SERVICE
+// ⚠️ CRITICAL: In production, REMOVE the direct Claude call.
+// Replace callAI() with: fetch("/api/chat", { method:"POST", body: ... })
+// Your server (Node/Express/Next.js) holds the API key securely.
+// ────────────────────────────────────────────
+const ApiService = {
+  async callAI(tenant, userMessage, history) {
+    // ══════════════════════════════════════════════
+    // ⚠️  DEMO ONLY — Direct API call (INSECURE)
+    // ══════════════════════════════════════════════
+    // PRODUCTION REPLACEMENT:
+    // const res = await fetch("/api/chat", {
+    //   method: "POST",
+    //   headers: { "Content-Type": "application/json", "Authorization": `Bearer ${AuthService.getSession()?.token}` },
+    //   body: JSON.stringify({ tenantSlug: tenant.slug, message: userMessage, history })
+    // });
+    // return res.json();
+    // ══════════════════════════════════════════════
+    try {
+      const res = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          system: `You are Apex, a warm AI counselor for ${tenant.name} (${tenant.tagline}).
+Fees: ${JSON.stringify(tenant.fees)}. Batches: Morning ${tenant.batches.morning}, Evening ${tenant.batches.evening}.
+Contact: ${tenant.contact}. Courses: ${tenant.courses.join(", ")}.
+Rules: Reply under 90 words. Be warm, use occasional emojis. Only discuss education/coaching topics.`,
+          messages: history.slice(-8).map((m) => ({ role: m.role === "bot" ? "assistant" : "user", content: m.text })),
+        }),
+      });
+      const data = await res.json();
+      return { text: data.content?.[0]?.text || "Let me connect you to our team!", source: "ai" };
+    } catch {
+      return { text: `Please call us directly at ${tenant.contact} 📞`, source: "error" };
+    }
+  },
+};
+
+// ────────────────────────────────────────────
+// LAYER 4 · DATABASE SERVICE
+// In prod: Supabase client / REST API calls
+// localStorage here mirrors the exact interface
+// ────────────────────────────────────────────
+const DbService = {
+  // In prod: INSERT INTO leads (...) VALUES (...)
+  saveLead(tenantSlug, lead) {
+    const key = `ep_leads_${tenantSlug}`;
+    const leads = this.getLeads(tenantSlug);
+    const newLead = { ...lead, id: `lead_${Date.now()}`, tenantSlug, createdAt: new Date().toISOString() };
+    localStorage.setItem(key, JSON.stringify([...leads, newLead]));
+    return newLead;
+  },
+  // In prod: SELECT * FROM leads WHERE tenant_slug = $1 ORDER BY created_at DESC
+  getLeads(tenantSlug) {
+    return JSON.parse(localStorage.getItem(`ep_leads_${tenantSlug}`) || "[]");
+  },
+  // In prod: DELETE FROM leads WHERE tenant_slug = $1
+  clearLeads(tenantSlug) {
+    localStorage.removeItem(`ep_leads_${tenantSlug}`);
+  },
+  // In prod: INSERT INTO analytics_events (...) or UPDATE stats SET ...
+  logEvent(tenantSlug, category) {
+    const key = `ep_stats_${tenantSlug}`;
+    const stats = JSON.parse(localStorage.getItem(key) || '{"questions":{},"total":0}');
+    stats.questions[category] = (stats.questions[category] || 0) + 1;
+    stats.total = (stats.total || 0) + 1;
+    localStorage.setItem(key, JSON.stringify(stats));
+  },
+  getStats(tenantSlug) {
+    return JSON.parse(localStorage.getItem(`ep_stats_${tenantSlug}`) || '{"questions":{},"total":0}');
+  },
+};
+
+// ────────────────────────────────────────────
+// AUTH CONTEXT
+// ────────────────────────────────────────────
+const AuthCtx = createContext(null);
+const TenantCtx = createContext(null);
+
+function useAuth() { return useContext(AuthCtx); }
+function useTenant() { return useContext(TenantCtx); }
+
+// ────────────────────────────────────────────
+// FAQ KNOWLEDGE BASE (per-tenant in prod)
+// In prod: store in DB, support PDF uploads → parsed FAQ rows
+// ────────────────────────────────────────────
+function buildFAQ(tenant) {
+  return [
+    { keywords: ["fee","cost","price","charge","payment","emi","admission","rupee"], category: "Fees & Admission",
+      answer: `Here are our current fees:\n\n${Object.entries(tenant.fees).map(([c,f])=>`📚 **${c}** — ${f}`).join("\n")}\n\n✅ EMI available · 🎓 Merit scholarships offered`,
+      quickReplies: ["Book Demo Class","Batch Timings","Get Callback"] },
+    { keywords: ["timing","batch","schedule","time","morning","evening","slot","when"], category: "Batch Timings",
+      answer: `We have two daily batches for all courses:\n\n🌅 **Morning** — ${tenant.batches.morning}\n🌆 **Evening** — ${tenant.batches.evening}\n\nWeekend batches also available!`,
+      quickReplies: ["Book Demo Class","Fees & Admission","Courses"] },
+    { keywords: ["demo","trial","free class","sample","visit"], category: "Demo Class",
+      answer: "A **free demo class** is the best way to experience our teaching! 🎉\n\nShare your details and we'll schedule it within 24 hours.",
+      startLead: true, leadContext: "demo", quickReplies: [] },
+    { keywords: ["callback","call me","contact","speak","reach","counselor"], category: "Callback Request",
+      answer: "Our counselor will call you within **24 hours**! 📞\n\nLet me collect your details quickly.",
+      startLead: true, leadContext: "callback", quickReplies: [] },
+    { keywords: ["test","exam","mock","upcoming","reminder","date","schedule"], category: "Tests & Reminders",
+      answer: "📅 **Upcoming Schedule:**\n\n🔴 JEE Mock Test #4 — May 24 @ 9:00 AM\n🟡 NEET Unit Test — May 23 @ 10:00 AM\n🟢 Foundation Quarterly — May 28 @ 8:30 AM\n\n💰 *Q2 fee dues pending — clear by May 20.*",
+      quickReplies: ["Doubt Support","Fees & Admission","Book Demo Class"] },
+    { keywords: ["doubt","syllabus","chapter","topic","study","homework","help"], category: "Doubt Support",
+      answer: "📖 **Current Coverage:**\n\n**JEE**: Rotational Motion · Electrochemistry · Calculus\n**NEET**: Human Physiology · Chemical Bonding · Optics\n\n💡 Doubt sessions every **Saturday 11AM–1PM**\n📲 WhatsApp: " + tenant.contact,
+      quickReplies: ["Batch Timings","Book Demo Class","Upcoming Tests"] },
+    { keywords: ["course","program","offer","jee","neet","foundation"], category: "Courses",
+      answer: `We offer **${tenant.courses.length} programs**:\n\n${tenant.courses.map(c=>`✅ ${c}`).join("\n")}\n\nAll include daily sheets, recorded lectures & weekly reports.`,
+      quickReplies: ["Fees & Admission","Batch Timings","Book Demo Class"] },
+  ];
+}
+
+function matchFAQ(faq, text) {
+  const lower = text.toLowerCase();
+  let best = null, bestScore = 0;
+  for (const f of faq) {
+    const score = f.keywords.filter((k) => lower.includes(k)).length;
+    if (score > bestScore) { bestScore = score; best = f; }
+  }
+  return bestScore >= 1 ? best : null;
+}
+
+// ────────────────────────────────────────────
+// LEAD FLOW
+// ────────────────────────────────────────────
+function useLeadFlow(tenant) {
+  const [flow, setFlow] = useState(null);
+  const start = (ctx) => setFlow({ step: "name", data: {}, context: ctx });
+  const reset = () => setFlow(null);
+  const next = (input) => {
+    if (!flow) return null;
+    const { step, data, context } = flow;
+    if (step === "name") {
+      setFlow({ step: "class", data: { ...data, name: input }, context });
+      return { text: `Nice to meet you, **${input}**! 😊 Which class are you in?`, quickReplies: ["Class 8","Class 9","Class 10","Class 11","Class 12","Dropper"] };
+    }
+    if (step === "class") {
+      setFlow({ step: "phone", data: { ...data, class: input }, context });
+      return { text: `Got it — **${input}**! What's your **phone number**? 📱`, quickReplies: [] };
+    }
+    if (step === "phone") {
+      if (!input.match(/\d{10}/)) return { text: "Please enter a valid **10-digit number**. 📞", quickReplies: [] };
+      if (!data.course) {
+        setFlow({ step: "course", data: { ...data, phone: input }, context });
+        return { text: "Almost done! Which **course** interests you?", quickReplies: tenant.courses };
+      }
+      const lead = DbService.saveLead(tenant.slug, { ...data, phone: input });
+      reset(); return confirmLead(lead, context);
+    }
+    if (step === "course") {
+      const lead = DbService.saveLead(tenant.slug, { ...data, course: input });
+      reset(); return confirmLead(lead, context);
+    }
+    return null;
+  };
+  return { flow, start, next, reset };
+}
+
+function confirmLead(lead, context) {
+  return {
+    text: `✅ **All set, ${lead.name}!**\n\n👤 ${lead.name} · 📚 ${lead.class} · 📞 ${lead.phone}\n🎯 ${lead.course || "Not specified"}\n\n${context === "demo" ? "We'll call within **24 hours** to schedule your free demo! 🎉" : "Our counselor will reach you within **24 hours**! 🎉"}`,
+    quickReplies: ["Batch Timings","Upcoming Tests","Doubt Support"],
+    isLeadComplete: true,
+  };
+}
+
+// ────────────────────────────────────────────
+// MARKDOWN RENDER
+// ────────────────────────────────────────────
+const md = (t) => t.replace(/\*\*(.*?)\*\*/g,"<strong>$1</strong>").replace(/\*(.*?)\*/g,"<em>$1</em>").replace(/\n/g,"<br/>");
+const fmtTime = (d) => new Date(d).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit"});
+const fmtDate = (d) => new Date(d).toLocaleString("en-IN",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit"});
+
+// ════════════════════════════════════════════
+// LOGIN PAGE
+// ════════════════════════════════════════════
+function LoginPage({ tenant, onLogin }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const handleLogin = async () => {
+    if (!username || !password) { setError("Please fill in all fields."); return; }
+    setLoading(true); setError("");
+    // Simulate network delay
+    await new Promise(r => setTimeout(r, 600));
+    const result = AuthService.login(tenant, username, password);
+    setLoading(false);
+    if (result.success) onLogin(result.session);
+    else setError(result.error);
+  };
+
+  return (
+    <div style={{ minHeight:"100vh", background:"#08080f", backgroundImage:"radial-gradient(ellipse at 30% 70%, #0d0a2e 0%, transparent 60%), radial-gradient(ellipse at 80% 20%, #0a1530 0%, transparent 60%)", display:"flex", alignItems:"center", justifyContent:"center", padding:20 }}>
+      <div style={{ width:"100%", maxWidth:380 }}>
+        {/* Logo */}
+        <div style={{ textAlign:"center", marginBottom:36 }}>
+          <div style={{ width:64, height:64, borderRadius:"50%", background:"linear-gradient(135deg,#7C6FFF,#4338ca)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:28, margin:"0 auto 16px", boxShadow:"0 0 30px rgba(124,111,255,0.4)" }}>🎓</div>
+          <div style={{ fontSize:22, fontWeight:800, color:"#fff", letterSpacing:"-0.5px" }}>{tenant.name}</div>
+          <div style={{ fontSize:13, color:"#6a62aa", marginTop:4 }}>Admin Portal</div>
+        </div>
+
+        {/* Card */}
+        <div style={{ background:"#13121e", border:"1px solid rgba(124,111,255,0.2)", borderRadius:20, padding:"28px 28px 24px", boxShadow:"0 30px 60px rgba(0,0,0,0.5)" }}>
+          <div style={{ fontSize:16, fontWeight:700, color:"#e8e4ff", marginBottom:20 }}>Sign in to Dashboard</div>
+
+          <label style={{ fontSize:12, color:"#6a62aa", fontWeight:700, letterSpacing:"0.06em", display:"block", marginBottom:6 }}>USERNAME</label>
+          <input
+            style={{ width:"100%", background:"#1e1c32", border:"1px solid rgba(124,111,255,0.2)", borderRadius:12, padding:"11px 14px", color:"#e8e4ff", fontSize:14, fontFamily:"inherit", outline:"none", marginBottom:14 }}
+            placeholder="admin"
+            value={username}
+            onChange={e=>setUsername(e.target.value)}
+            onKeyDown={e=>e.key==="Enter"&&handleLogin()}
+          />
+
+          <label style={{ fontSize:12, color:"#6a62aa", fontWeight:700, letterSpacing:"0.06em", display:"block", marginBottom:6 }}>PASSWORD</label>
+          <input
+            type="password"
+            style={{ width:"100%", background:"#1e1c32", border:"1px solid rgba(124,111,255,0.2)", borderRadius:12, padding:"11px 14px", color:"#e8e4ff", fontSize:14, fontFamily:"inherit", outline:"none", marginBottom:6 }}
+            placeholder="••••••••"
+            value={password}
+            onChange={e=>setPassword(e.target.value)}
+            onKeyDown={e=>e.key==="Enter"&&handleLogin()}
+          />
+
+          {error && <div style={{ fontSize:12, color:"#f87171", marginBottom:10, padding:"8px 12px", background:"rgba(248,113,113,0.1)", borderRadius:8 }}>⚠️ {error}</div>}
+
+          <div style={{ fontSize:11, color:"#4a4470", marginBottom:16 }}>Demo: username <strong style={{color:"#7C6FFF"}}>admin</strong> / password <strong style={{color:"#7C6FFF"}}>admin123</strong></div>
+
+          <button
+            onClick={handleLogin}
+            disabled={loading}
+            style={{ width:"100%", background:"linear-gradient(135deg,#7C6FFF,#4338ca)", border:"none", borderRadius:12, color:"#fff", fontSize:15, fontWeight:700, padding:"13px", cursor:"pointer", fontFamily:"inherit", opacity:loading?0.7:1 }}
+          >
+            {loading ? "Signing in..." : "Sign In →"}
+          </button>
+        </div>
+
+        <div style={{ textAlign:"center", marginTop:16, fontSize:12, color:"#3a3460" }}>
+          🔒 Protected admin area · {tenant.name}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════
+// ADMIN DASHBOARD (protected)
+// ════════════════════════════════════════════
+function AdminDashboard({ onBack }) {
+  const { session, logout } = useAuth();
+  const tenant = useTenant();
+  const [leads, setLeads] = useState(DB_leads => DbService.getLeads(tenant.slug));
+  const [stats] = useState(() => DbService.getStats(tenant.slug));
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [filter, setFilter] = useState("all");
+
+  const topQ = Object.entries(stats.questions).sort((a,b)=>b[1]-a[1]).slice(0,6);
+  const maxQ = topQ[0]?.[1] || 1;
+  const filtered = filter === "all" ? leads : leads.filter(l => l.context === filter);
+  const demoCount = leads.filter(l=>l.context==="demo").length;
+  const callbackCount = leads.filter(l=>l.context==="callback").length;
+
+  const handleClear = () => {
+    if (!confirmClear) { setConfirmClear(true); return; }
+    DbService.clearLeads(tenant.slug);
+    setLeads([]);
+    setConfirmClear(false);
+  };
+
+  const S = {
+    page: { minHeight:"100vh", background:"#08080f", backgroundImage:"radial-gradient(ellipse at 20% 80%, #0d0a2e 0%,transparent 55%)", fontFamily:"'Sora','Nunito',sans-serif", color:"#e8e4ff" },
+    topBar: { background:"#13121e", borderBottom:"1px solid rgba(124,111,255,0.15)", padding:"14px 24px", display:"flex", alignItems:"center", justifyContent:"space-between", position:"sticky", top:0, zIndex:10 },
+    logo: { fontSize:15, fontWeight:800, color:"#fff" },
+    topRight: { display:"flex", gap:10, alignItems:"center" },
+    sessionTag: { fontSize:11, color:"#6a62aa", background:"rgba(124,111,255,0.1)", border:"1px solid rgba(124,111,255,0.2)", borderRadius:20, padding:"4px 12px" },
+    btn: (variant) => ({ background: variant==="danger"?"rgba(248,113,113,0.12)":variant==="ghost"?"rgba(124,111,255,0.1)":"linear-gradient(135deg,#7C6FFF,#4338ca)", border: variant==="danger"?"1px solid rgba(248,113,113,0.3)":variant==="ghost"?"1px solid rgba(124,111,255,0.2)":"none", color: variant==="danger"?"#f87171":variant==="ghost"?"#a09ade":"#fff", borderRadius:10, padding:"7px 14px", cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:600 }),
+    body: { padding:"24px", maxWidth:720, margin:"0 auto" },
+    grid4: { display:"grid", gridTemplateColumns:"repeat(2,1fr)", gap:12, marginBottom:24 },
+    statCard: (c) => ({ background:`${c}10`, border:`1px solid ${c}30`, borderRadius:16, padding:"18px 20px" }),
+    statN: { fontSize:32, fontWeight:800, color:"#fff", letterSpacing:"-1px" },
+    statL: { fontSize:11, color:"#6a62aa", marginTop:3, fontWeight:600, letterSpacing:"0.04em", textTransform:"uppercase" },
+    section: { marginBottom:24 },
+    sHead: { fontSize:11, fontWeight:700, color:"#7C6FFF", letterSpacing:"0.08em", textTransform:"uppercase", marginBottom:12 },
+    card: { background:"#13121e", border:"1px solid rgba(124,111,255,0.12)", borderRadius:14, overflow:"hidden" },
+    filterRow: { display:"flex", gap:8, marginBottom:12 },
+    filterBtn: (active) => ({ background:active?"rgba(124,111,255,0.2)":"transparent", border:"1px solid"+(active?" rgba(124,111,255,0.4)":" rgba(124,111,255,0.15)"), color:active?"#a09ade":"#5a527a", borderRadius:20, padding:"5px 14px", cursor:"pointer", fontSize:12, fontFamily:"inherit", fontWeight:600 }),
+    leadRow: { padding:"14px 16px", borderBottom:"1px solid rgba(124,111,255,0.08)", display:"flex", gap:12, alignItems:"flex-start" },
+    leadAvatar: { width:36, height:36, borderRadius:"50%", background:"linear-gradient(135deg,#7C6FFF30,#4338ca30)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:16, flexShrink:0 },
+    badge: (t) => ({ display:"inline-block", background:t==="demo"?"#14291e":"#14203a", color:t==="demo"?"#4ade80":"#60a5fa", border:`1px solid ${t==="demo"?"#4ade8030":"#60a5fa30"}`, borderRadius:20, padding:"2px 10px", fontSize:10, fontWeight:700, marginLeft:6 }),
+    empty: { padding:"32px", textAlign:"center", color:"#3a3460", fontSize:13 },
+    qRow: { padding:"10px 16px", borderBottom:"1px solid rgba(124,111,255,0.06)", display:"flex", justifyContent:"space-between", alignItems:"center" },
+    qBarWrap: { height:3, background:"#1e1c32", borderRadius:3, margin:"0 16px 10px", overflow:"hidden" },
+    qBarFill: (pct,c) => ({ height:"100%", width:`${pct}%`, background:c, borderRadius:3, transition:"width 0.4s" }),
+    barColors: ["#7C6FFF","#60a5fa","#4ade80","#f59e0b","#f87171","#a78bfa"],
+  };
+
+  return (
+    <div style={S.page}>
+      <style>{`@import url('https://fonts.googleapis.com/css2?family=Sora:wght@400;600;700;800&display=swap');`}</style>
+      {/* Top bar */}
+      <div style={S.topBar}>
+        <div style={{ display:"flex", alignItems:"center", gap:12 }}>
+          <button style={S.btn("ghost")} onClick={onBack}>← Chat</button>
+          <span style={S.logo}>📊 {tenant.name} · Dashboard</span>
+        </div>
+        <div style={S.topRight}>
+          <span style={S.sessionTag}>👤 {session.username}</span>
+          <button style={S.btn("ghost")} onClick={logout}>Sign Out</button>
+        </div>
+      </div>
+
+      <div style={S.body}>
+        {/* Stat cards */}
+        <div style={S.grid4}>
+          <div style={S.statCard("#7C6FFF")}><div style={S.statN}>{leads.length}</div><div style={S.statL}>Total Leads</div></div>
+          <div style={S.statCard("#4ade80")}><div style={S.statN}>{demoCount}</div><div style={S.statL}>Demo Requests</div></div>
+          <div style={S.statCard("#60a5fa")}><div style={S.statN}>{callbackCount}</div><div style={S.statL}>Callbacks</div></div>
+          <div style={S.statCard("#f59e0b")}><div style={S.statN}>{stats.total||0}</div><div style={S.statL}>Interactions</div></div>
+        </div>
+
+        {/* Top questions */}
+        <div style={S.section}>
+          <div style={S.sHead}>🔥 Most Asked Topics</div>
+          <div style={S.card}>
+            {topQ.length === 0 ? <div style={S.empty}>No data yet — start chatting!</div> : topQ.map(([cat,cnt],i)=>(
+              <div key={cat}>
+                <div style={S.qRow}>
+                  <span style={{fontSize:13,color:"#c4c0e8"}}>{cat}</span>
+                  <span style={{fontSize:13,fontWeight:700,color:S.barColors[i%6]}}>{cnt}</span>
+                </div>
+                <div style={S.qBarWrap}><div style={S.qBarFill(Math.round(cnt/maxQ*100),S.barColors[i%6])} /></div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Leads */}
+        <div style={S.section}>
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:12 }}>
+            <div style={S.sHead}>👥 Leads</div>
+            <button
+              style={S.btn("danger")}
+              onClick={handleClear}
+            >
+              {confirmClear ? "⚠️ Confirm Clear All" : "🗑 Clear Leads"}
+            </button>
+          </div>
+          {confirmClear && <div style={{fontSize:12,color:"#f87171",marginBottom:10,padding:"8px 12px",background:"rgba(248,113,113,0.08)",borderRadius:8}}>This will permanently delete all leads. Click again to confirm.</div>}
+
+          {/* Filter */}
+          <div style={S.filterRow}>
+            {["all","demo","callback"].map(f=>(
+              <button key={f} style={S.filterBtn(filter===f)} onClick={()=>setFilter(f)}>{f==="all"?"All":f==="demo"?"Demo Requests":"Callbacks"}</button>
+            ))}
+          </div>
+
+          <div style={S.card}>
+            {filtered.length === 0 ? (
+              <div style={S.empty}>{leads.length===0?"No leads collected yet.":"No leads match this filter."}</div>
+            ) : [...filtered].reverse().map((lead,i)=>(
+              <div key={lead.id} style={S.leadRow}>
+                <div style={S.leadAvatar}>👤</div>
+                <div style={{flex:1}}>
+                  <div style={{fontWeight:700,color:"#e8e4ff",fontSize:14}}>
+                    {lead.name}
+                    <span style={S.badge(lead.context)}>{lead.context==="demo"?"Demo":"Callback"}</span>
+                  </div>
+                  <div style={{fontSize:12,color:"#6a62aa",marginTop:3}}>
+                    📚 {lead.class} &nbsp;·&nbsp; 🎯 {lead.course||"N/A"} &nbsp;·&nbsp; 📞 {lead.phone}
+                  </div>
+                  <div style={{fontSize:11,color:"#3a3460",marginTop:2}}>🕐 {fmtDate(lead.createdAt)}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Architecture note */}
+        <div style={{background:"rgba(124,111,255,0.05)",border:"1px solid rgba(124,111,255,0.15)",borderRadius:14,padding:"16px 18px",fontSize:12,color:"#6a62aa",lineHeight:1.7}}>
+          <div style={{fontWeight:700,color:"#7C6FFF",marginBottom:6}}>🏗 Production Checklist</div>
+          ✅ Multi-tenant config layer (swap to DB query by slug)<br/>
+          ✅ Auth service (swap localStorage session → JWT + Supabase Auth)<br/>
+          ✅ Backend API layer (swap direct Claude call → /api/chat route)<br/>
+          ✅ DB service (swap localStorage → Supabase / PostgreSQL)<br/>
+          ✅ Protected admin routes (auth-gated dashboard)<br/>
+          ✅ Destructive action confirmation (lead clearing)<br/>
+          ⬜ Real bcrypt password hashing (server-side)<br/>
+          ⬜ PDF upload → FAQ knowledge base parser<br/>
+          ⬜ Webhook → WhatsApp / email on new lead
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════
+// CHATBOT UI
+// ════════════════════════════════════════════
+const STARTERS = ["Fees & Admission","Batch Timings","Book Demo Class","Upcoming Tests","Doubt Support"];
+
+function ChatBot({ onOpenDashboard }) {
+  const tenant = useTenant();
+  const { isLoggedIn } = useAuth();
+  const faq = buildFAQ(tenant);
+  const [messages, setMessages] = useState([{
+    id:1, role:"bot", time:new Date(),
+    text:`Hello! 👋 I'm **Apex**, your AI counselor at **${tenant.name}**.\n\nI can help with admissions, fees, batches, demo classes, and more. What would you like to know?`,
+    quickReplies: STARTERS,
+  }]);
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const leadFlow = useLeadFlow(tenant);
+  const history = useRef([]);
+  const bottomRef = useRef(null);
+  const leads = DbService.getLeads(tenant.slug);
+
+  useEffect(()=>{ bottomRef.current?.scrollIntoView({behavior:"smooth"}); },[messages,loading]);
+
+  const pushBot = useCallback((msg) => {
+    setMessages(m=>[...m,{id:Date.now()+Math.random(),role:"bot",time:new Date(),...msg}]);
+  },[]);
+
+  const handleSend = async (text) => {
+    if (!text.trim()||loading) return;
+    setInput("");
+    const userMsg = {id:Date.now(),role:"user",time:new Date(),text,quickReplies:[]};
+    setMessages(m=>[...m,userMsg]);
+    history.current.push({role:"user",text});
+    setLoading(true);
+
+    let response;
+    if (leadFlow.flow) {
+      response = leadFlow.next(text);
+    } else {
+      const match = matchFAQ(faq, text);
+      if (match) {
+        DbService.logEvent(tenant.slug, match.category);
+        if (match.startLead) { leadFlow.start(match.leadContext); response = {text:match.answer,quickReplies:[]}; }
+        else response = {text:match.answer,quickReplies:match.quickReplies};
+      } else {
+        DbService.logEvent(tenant.slug,"AI Fallback");
+        response = await ApiService.callAI(tenant, text, history.current);
+        response.quickReplies = STARTERS;
+      }
+    }
+    if (response?.isLeadComplete) DbService.logEvent(tenant.slug,"Lead Captured");
+    history.current.push({role:"bot",text:response?.text||""});
+    setLoading(false);
+    pushBot(response||{text:"I didn't catch that! Here's what I can help with:",quickReplies:STARTERS});
+  };
+
+  const S = {
+    root: { fontFamily:"'Nunito','Segoe UI',sans-serif", minHeight:"100vh", background:"#08080f", backgroundImage:"radial-gradient(ellipse at 15% 85%,#0d0a2e 0%,transparent 55%),radial-gradient(ellipse at 85% 15%,#0a1530 0%,transparent 55%)", display:"flex", alignItems:"center", justifyContent:"center", padding:16 },
+    wrap: { width:"100%", maxWidth:430, height:"92vh", maxHeight:800, display:"flex", flexDirection:"column", borderRadius:28, overflow:"hidden", boxShadow:"0 0 0 1px rgba(124,111,255,0.15),0 50px 100px rgba(0,0,0,0.6)", background:"#11101c" },
+    hdr: { background:"linear-gradient(160deg,#1a1840 0%,#0f0e1a 100%)", borderBottom:"1px solid rgba(124,111,255,0.18)", padding:"18px 18px 14px" },
+    hRow: { display:"flex", alignItems:"center", gap:12, marginBottom:10 },
+    av: { width:48, height:48, borderRadius:"50%", background:"linear-gradient(135deg,#7C6FFF,#4338ca)", display:"flex", alignItems:"center", justifyContent:"center", fontSize:24, flexShrink:0, boxShadow:"0 0 24px rgba(124,111,255,0.45)" },
+    hName: { fontSize:16, fontWeight:800, color:"#fff", letterSpacing:"-0.3px" },
+    hSub: { fontSize:11, color:"#6a62aa", marginTop:2 },
+    hBot: { display:"flex", alignItems:"center", justifyContent:"space-between" },
+    online: { display:"flex", alignItems:"center", gap:6, fontSize:11, color:"#8880cc" },
+    dot: { width:7, height:7, borderRadius:"50%", background:"#4ade80", boxShadow:"0 0 8px #4ade80", animation:"pulse 2s infinite" },
+    dashBtn: { background:"rgba(124,111,255,0.12)", border:"1px solid rgba(124,111,255,0.25)", borderRadius:20, color:"#a09ade", fontSize:11, padding:"5px 12px", cursor:"pointer", fontFamily:"inherit", fontWeight:700 },
+    msgs: { flex:1, overflowY:"auto", padding:"16px 14px", display:"flex", flexDirection:"column", gap:12 },
+    bWrap: (r) => ({ display:"flex", flexDirection:"column", alignItems:r==="user"?"flex-end":"flex-start" }),
+    bubble: (r) => ({ maxWidth:"78%", background:r==="user"?"linear-gradient(135deg,#7C6FFF 0%,#4338ca 100%)":"#1e1c32", color:r==="user"?"#fff":"#ccc8f0", padding:"11px 15px", borderRadius:r==="user"?"18px 18px 4px 18px":"18px 18px 18px 4px", fontSize:14, lineHeight:1.65, border:r==="bot"?"1px solid rgba(124,111,255,0.12)":"none", boxShadow:r==="user"?"0 4px 20px rgba(124,111,255,0.35)":"0 2px 10px rgba(0,0,0,0.3)" }),
+    qrWrap: { display:"flex", flexWrap:"wrap", gap:6, marginTop:6, maxWidth:"88%" },
+    qr: { background:"rgba(124,111,255,0.1)", border:"1px solid rgba(124,111,255,0.3)", borderRadius:20, color:"#9089d8", fontSize:12, padding:"6px 14px", cursor:"pointer", fontFamily:"inherit", fontWeight:700 },
+    tDot: (d) => ({ width:7, height:7, borderRadius:"50%", background:"#7C6FFF", display:"inline-block", margin:"0 2px", animation:"bounce 1.2s infinite", animationDelay:d }),
+    inRow: { borderTop:"1px solid rgba(124,111,255,0.12)", background:"#0f0e1a", padding:"12px 14px", display:"flex", gap:10, alignItems:"center" },
+    inp: { flex:1, background:"#1e1c32", border:"1px solid rgba(124,111,255,0.18)", borderRadius:22, padding:"11px 18px", color:"#ccc8f0", fontSize:14, fontFamily:"inherit", outline:"none" },
+    send: { width:44, height:44, borderRadius:"50%", flexShrink:0, background:"linear-gradient(135deg,#7C6FFF,#4338ca)", border:"none", cursor:"pointer", display:"flex", alignItems:"center", justifyContent:"center", fontSize:17, color:"#fff", boxShadow:"0 4px 14px rgba(124,111,255,0.5)" },
+    tl: { fontSize:10, color:"#3a3460", marginTop:4 },
+  };
+
+  return (
+    <div style={S.root}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800&display=swap');
+        *{box-sizing:border-box;margin:0;padding:0}
+        @keyframes bounce{0%,60%,100%{transform:translateY(0)}30%{transform:translateY(-5px)}}
+        @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.5}}
+        ::-webkit-scrollbar{width:4px}::-webkit-scrollbar-thumb{background:#2a2560;border-radius:4px}
+        .qr:hover{background:rgba(124,111,255,0.25)!important;color:#c0b8ff!important}
+        .send:hover{transform:scale(1.08)}
+        .inp:focus{border-color:rgba(124,111,255,0.45)!important}
+        .dbtn:hover{background:rgba(124,111,255,0.2)!important}
+      `}</style>
+      <div style={S.wrap}>
+        <div style={S.hdr}>
+          <div style={S.hRow}>
+            <div style={S.av}>🎓</div>
+            <div style={{flex:1}}>
+              <div style={S.hName}>Apex — AI Counselor</div>
+              <div style={S.hSub}>{tenant.name} · {tenant.tagline}</div>
+            </div>
+          </div>
+          <div style={S.hBot}>
+            <div style={S.online}><div style={S.dot}/>Online · Instant replies</div>
+            <button className="dbtn" style={S.dashBtn} onClick={onOpenDashboard}>
+              {isLoggedIn ? `📊 Dashboard · ${leads.length} leads` : "🔐 Admin Login"}
+            </button>
+          </div>
+        </div>
+
+        <div style={S.msgs}>
+          {messages.map(msg=>(
+            <div key={msg.id} style={S.bWrap(msg.role)}>
+              <div style={S.bubble(msg.role)}><div dangerouslySetInnerHTML={{__html:md(msg.text)}}/></div>
+              {msg.quickReplies?.length>0&&(
+                <div style={S.qrWrap}>{msg.quickReplies.map(qr=>(
+                  <button key={qr} className="qr" style={S.qr} onClick={()=>handleSend(qr)}>{qr}</button>
+                ))}</div>
+              )}
+              <div style={S.tl}>{fmtTime(msg.time)}</div>
+            </div>
+          ))}
+          {loading&&(
+            <div style={S.bWrap("bot")}>
+              <div style={S.bubble("bot")}>
+                <span style={S.tDot("0s")}/><span style={S.tDot("0.2s")}/><span style={S.tDot("0.4s")}/>
+              </div>
+            </div>
+          )}
+          <div ref={bottomRef}/>
+        </div>
+
+        <div style={S.inRow}>
+          <input className="inp" style={S.inp} placeholder="Type your question..." value={input}
+            onChange={e=>setInput(e.target.value)} onKeyDown={e=>e.key==="Enter"&&handleSend(input)}/>
+          <button className="send" style={S.send} onClick={()=>handleSend(input)}>➤</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ════════════════════════════════════════════
+// ROOT APP — Auth + Tenant Provider
+// ════════════════════════════════════════════
+export default function App() {
+  const tenant = getCurrentTenant();
+  const [session, setSession] = useState(() => AuthService.getSession());
+  const [page, setPage] = useState("chat"); // "chat" | "login" | "dashboard"
+
+  const authValue = {
+    session,
+    isLoggedIn: !!session,
+    login: (s) => { setSession(s); setPage("dashboard"); },
+    logout: () => { AuthService.logout(); setSession(null); setPage("chat"); },
+  };
+
+  const handleAdminClick = () => {
+    if (session) setPage("dashboard");
+    else setPage("login");
+  };
+
+  return (
+    <TenantCtx.Provider value={tenant}>
+      <AuthCtx.Provider value={authValue}>
+        {page === "chat" && <ChatBot onOpenDashboard={handleAdminClick} />}
+        {page === "login" && <LoginPage tenant={tenant} onLogin={(s) => { setSession(s); setPage("dashboard"); }} />}
+        {page === "dashboard" && session && <AdminDashboard onBack={() => setPage("chat")} />}
+        {page === "dashboard" && !session && <LoginPage tenant={tenant} onLogin={(s) => { setSession(s); setPage("dashboard"); }} />}
+      </AuthCtx.Provider>
+    </TenantCtx.Provider>
+  );
+}
